@@ -30,6 +30,12 @@ are preserved and the incomplete trailing call is dropped cleanly without
 leaking raw Tekken tool markup into `content` (matching non-streaming behavior).
 Validate and authorize each action in the client before execution.
 
+`GET /metrics` exposes vLLM-compatible Prometheus counters for prompt and
+generation tokens, cached prompt tokens, active and waiting requests, KV cache
+usage, and finished or failed requests. Token counters advance as generation
+chunks arrive and prompt counters advance when requests complete. The metrics
+endpoint remains available if Atlas exits.
+
 An integer `seed` is accepted for greedy decoding. Sampling with a seed
 is unsupported. An explicit `chat_template_kwargs.enable_thinking=false`
 closes an empty thinking block in the input because the checkpoint only

@@ -74,6 +74,7 @@ def run(dispatch):
                     break
                 sequence += 1
                 pending[sequence] = job
+                dispatch.telemetry.submitted(job)
                 scope = job.body.pop("scope", None)
                 from serving import encode_wire
 
@@ -111,25 +112,39 @@ def run(dispatch):
                 job = pending[event["lane"]]
                 piece = event["chunk"]
                 job.tokens.extend(piece)
+                dispatch.telemetry.progress(job)
                 job.events.put(piece)
             if hasattr(r, "sync_vision_cache"):
                 r.sync_vision_cache(event)
-            r.info.update(
-                kv_mapped_tokens=event["kv_mapped_tokens"], queued=event["queued"]
-            )
             for item in event["done"]:
                 job = pending[item["tag"]]
                 row = item["row"]
                 if job.body["stream"] and row["ids"] != job.tokens:
                     raise RuntimeError("Stream and final tokens differ")
+                from serving import request_finish_reason
+
+                dispatch.telemetry.finish(job, row, request_finish_reason(r, job, row))
                 job.events.put(row)
                 del pending[item["tag"]]
+            # Publish a snapshot only after completed jobs have left pending.
+            # Atlas admits FIFO; admitted prefills count as running, while its
+            # remaining queue tail counts as waiting.
+            dispatch.telemetry.queue_update(
+                event["queued"], event["kv_mapped_tokens"], pending, r.info
+            )
         except Exception as exc:  # noqa: BLE001 - report owner failures to every blocked caller
             if hasattr(r, "reset_vision_cache"):
                 r.reset_vision_cache()
             for job in pending.values():
+                dispatch.telemetry.fail(job)
                 job.events.put(exc)
             pending.clear()
             if barrier is not None:
+                dispatch.telemetry.fail(barrier)
                 barrier.events.put(exc)
                 barrier = None
+            # Atlas clears its internal queue on the driver error path. Publish
+            # that fact so a failed owner cannot leave stale waiting requests.
+            dispatch.telemetry.queue_update(
+                0, r.info.get("kv_mapped_tokens"), {}, r.info
+            )

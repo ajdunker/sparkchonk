@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import completions
 import sessions
 import tool_calls
+from telemetry import Telemetry
 
 
 def encode_wire(body, resident_hashes=None):
@@ -58,6 +59,22 @@ class Job:
     body: dict
     events: queue.SimpleQueue = field(default_factory=queue.SimpleQueue)
     tokens: list = field(default_factory=list)
+    request_tools: bool = False
+
+
+def request_finish_reason(runner, job, row):
+    ids = row["ids"]
+    stopped = bool(ids) and ids[-1] == job.body.get("eos", 2)
+    reason = "stop" if stopped else "length"
+    if not job.request_tools:
+        return reason
+    # This is the same non-truncated parse used by Runner.response(). In
+    # particular, a malformed trailing fragment does not report a valid earlier
+    # call as a final tool_calls result.
+    _, calls = tool_calls.parse(runner.tok, ids, truncated=not stopped)
+    if calls and stopped:
+        reason = "tool_calls"
+    return reason
 
 
 class Dispatch:
@@ -65,6 +82,7 @@ class Dispatch:
         self.runner = runner
         self.window = window
         self.jobs = queue.Queue(maxsize=128)
+        self.telemetry = Telemetry()
         self.worker = threading.Thread(target=self.work, daemon=True)
         self.worker.start()
 
@@ -100,6 +118,7 @@ class Dispatch:
                     self.execute(group)
             except Exception as exc:  # noqa: BLE001 - every waiter must be unblocked
                 for job in group:
+                    self.telemetry.fail(job)
                     job.events.put(exc)
             if closing:
                 return
@@ -117,9 +136,13 @@ class Dispatch:
                 )
                 + "\n"
             )
+        for job in group:
+            self.telemetry.submitted(job)
         try:
             r.child.stdin.write(line)
             r.child.stdin.flush()
+            for job in group:
+                self.telemetry.running(job)
             while True:
                 event = r.read()
                 if "chunk" not in event:
@@ -127,6 +150,7 @@ class Dispatch:
                 job = group[event["lane"]]
                 piece = event["chunk"]
                 job.tokens.extend(piece)
+                self.telemetry.progress(job)
                 job.events.put(piece)
         except Exception:
             if hasattr(r, "reset_vision_cache"):
@@ -140,6 +164,7 @@ class Dispatch:
         for j, row in zip(group, rows):
             if j.body["stream"] and j.tokens != row["ids"]:
                 raise RuntimeError("Stream and final tokens differ")
+            self.telemetry.finish(j, row, request_finish_reason(r, j, row))
             j.events.put(row)
 
 
@@ -245,7 +270,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         r = self.server.runner
-        if r.child.poll() is not None:
+        if self.path == "/metrics":
+            data = self.server.dispatch.telemetry.render(r.info)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        elif r.child.poll() is not None:
             self.send(503, {"error": "Atlas exited"})
         elif self.path == "/health":
             self.send(200, r.info)
@@ -324,11 +356,15 @@ class Handler(BaseHTTPRequestHandler):
                             json.dumps(encode_wire(body), separators=(",", ":")) + "\n"
                         )
                         r._last_raw_req = (raw_payload, req, dict(body))
-                job = Job(body)
+                job = Job(body, request_tools=bool(req.get("tools")))
+                self.server.dispatch.telemetry.start(job)
                 self.server.dispatch.jobs.put_nowait(job)
             except queue.Full:
+                self.server.dispatch.telemetry.fail(job, admitted=False)
                 return self.send(503, {"error": "Queue full"})
             except (ValueError, TypeError) as exc:
+                if "job" in locals():
+                    self.server.dispatch.telemetry.fail(job)
                 return self.send(400, {"error": str(exc)})
             if not body["stream"]:
                 obj = job.events.get()
